@@ -23,6 +23,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--subjects", type=int, default=4)
     ap.add_argument("--relations", default="city")
+    ap.add_argument("--model", default=MODEL)
     ap.add_argument("--out", default=None)
     ap.add_argument("--set", nargs="*", default=[], help="cfg overrides, k=v")
     args = ap.parse_args()
@@ -31,11 +32,15 @@ def main():
     for kv in args.set:
         k, v = kv.split("=", 1)
         cur = getattr(cfg, k)
-        setattr(cfg, k, type(cur)(v) if not isinstance(cur, bool) else v.lower() in ("1", "true"))
+        if cur is None:                       # e.g. device: None -> keep strings as-is
+            setattr(cfg, k, v)
+        else:
+            setattr(cfg, k, type(cur)(v) if not isinstance(cur, bool)
+                    else v.lower() in ("1", "true"))
 
     facts = battery(args.subjects, tuple(args.relations.split(",")))
-    print(f"baking {len(facts)} facts")
-    sb = SuperBake.load(MODEL, cfg)
+    print(f"baking {len(facts)} facts into {args.model}")
+    sb = SuperBake.load(args.model, cfg)
     t0 = time.time()
     rec = sb.bake(facts)
     print(json.dumps(rec["summary"], indent=2))

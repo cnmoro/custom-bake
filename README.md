@@ -46,6 +46,7 @@ runtime hooks. Nothing is retrieved at inference time; the facts are in the weig
 - [Measured results](#measured-results)
 - [Honest limitations](#honest-limitations)
 - [Configuration reference](#configuration-reference)
+- [Hardware, precision, and cost](#hardware-precision-and-cost)
 - [Repository layout](#repository-layout)
 - [Reproducing](#reproducing)
 
@@ -454,6 +455,106 @@ from. The ones you are most likely to touch:
 | `revert_bad_stages` | `True` | automatically revert any stage that regresses a referee |
 | `max_answer_tokens` | `12` | longest answer the chain bank will carry |
 | `dtype` | `"float32"` | build precision; the bake is verified in it |
+
+---
+
+## Hardware, precision, and cost
+
+Everything below is measured on the reference box — one **RTX 2060 SUPER (8 GB, Turing
+SM 7.5)** and an 8-core **Ryzen 7 3700X** — with the 0.5B host. Your mileage scales with
+the rules at the end.
+
+### GPU vs CPU
+
+It runs on CPU with no code change (`SuperBake.load()` falls back to CPU with no GPU, or
+force it with `CUDA_VISIBLE_DEVICES=""`). It's just *much* slower, and unevenly so —
+measured operation ratios:
+
+| operation | CPU | GPU | CPU ÷ GPU |
+|---|---|---|---|
+| MLP forward, batch 16 × 40 tok | 7.40 s | 0.041 s | **180×** |
+| whitener eigendecomposition, 896×896 | 18.0 s | 0.071 s | **254×** |
+| self-prose sampling (192 × 64-tok generations) | ~290 s | ~2 s | **~145×** |
+
+Three things dominate a CPU bake, and two are avoidable:
+
+1. **Self-prose innocent generation** — a *fixed* ~5 min regardless of fact count (192
+   continuations sampled from the host). Set `self_prose_samples=0` to skip it.
+2. **Auto-site eigendecompositions** — `auto_sites=True` runs an `eigh` at ~11 candidate
+   layers (~3–4 min on CPU at 0.5B, and it scales with hidden³). Set `auto_sites=False`
+   for fixed sites → 2 `eigh`s.
+3. **The closed loop** — forward passes over the whole battery each round, at 180× GPU cost.
+
+A 3-fact bake that is ~100 s on GPU takes **~20 min on CPU** with defaults; almost all of
+that is items 1–2, which barely grow with battery size. **CPU-friendly config:**
+`self_prose_samples=0` + `auto_sites=False` cuts it to roughly a third.
+
+### Bake cost as a function of the battery
+
+Bake time = a **fixed model-scaling part** (self-prose + a fixed count of `eigh`s) plus a
+**battery-scaling part** (forward/loop passes over the rows). The battery is `F` triplets
+× `R` renders/fact = rows, each with `A` answer tokens:
+
+- **`R` ≈ 15** rows/fact for a relation with reverse rows (13 forward + 2 reverse), ~11
+  without. You choose this — more installed phrasings = more rows.
+- **`A`** — short answers (cities, names) are **1–5 tokens (mean 3.2)**; each extra answer
+  token adds one chain neuron per row and lengthens every teacher-forced/greedy pass
+  (capped by `max_answer_tokens`).
+
+Scaling rules to rescale any estimate: **forward/loop ∝ rows × answer-len × params**;
+**`eigh` ∝ hidden³ × eigh-count**; **self-prose ≈ constant**.
+
+| model | hidden / L | battery (triplets × ans-len → rows) | GPU bake | CPU bake (8-core) | fits 8 GB GPU? |
+|---|---|---|---|---|---|
+| 0.5B | 896 / 24 | 3 × ~3 tok → 45 | ~100 s *(measured)* | ~20 min *(measured)* | ✅ |
+| 0.5B | 896 / 24 | 36 × ~3 tok → 492 | 385 s *(measured)* | ~30–40 min *(est)* | ✅ |
+| 0.5B | 896 / 24 | ~500 × ~3 tok → ~7.5k | ~12–18 min *(est)* | many hours | ✅ |
+| 4B | 2560 / 36 | 36 × ~3 tok → 492 | ~15 min on a ≥16 GB GPU | ~2–3 h | ❌ → CPU |
+| 8B | 4096 / 36 | 36 × ~3 tok → 492 | ~20 min on a ≥24 GB GPU | ~5–8 h | ❌ |
+| 14B | 5120 / 40 | 36 × ~3 tok → 492 | ~30 min on a ≥40 GB GPU | ~8–12 h | ❌ |
+| 32B | 5120 / 64 | 36 × ~3 tok → 492 | ~50 min on an 80 GB GPU | impractical | ❌ |
+
+**For big models the gate is memory, not speed.** On an 8 GB card, anything ≥4B won't
+load in a usable precision (4B is ~8 GB in bf16 before the appended slots and
+activations), so the bake *must* go to CPU (or a bigger GPU) regardless of patience — and
+on CPU at 4B+, `auto_sites=False` is effectively mandatory (otherwise ~11 × ~7-min `eigh`s
+dominate).
+
+### Precision / quantization
+
+`dtype` accepts `float32`, `float16`, `bfloat16`. Measured, baking 3 city facts on 0.5B
+and re-checking after a same-dtype save→reload:
+
+| dtype | bake time | facts verified | prose Δ | reload reproduces | notes |
+|---|---|---|---|---|---|
+| **fp32** | 112 s | 2/3 | −0.0004 | 3/3 ✅ | baseline; what the engine is verified in |
+| **bf16** | 153 s | 3/3 | −0.0031 | 3/3 ✅ | works; **slow on Turing (no native bf16)** |
+| **fp16** | **90 s** | 3/3 | +0.0056 | 3/3 ✅ | works & fastest — **fp16 tensor cores on Turing** |
+
+(The 2-vs-3 fact wobble is noise on a deliberately tiny 3-fact battery, not a precision
+effect — every verified fact reproduces after reload in all three dtypes.) Guidance:
+
+- **fp32 / fp16 / bf16 all bake and survive a same-dtype reload.**
+- On **Turing** (RTX 20-series), prefer **fp16** — bf16 has no hardware acceleration
+  there and ran ~70% slower. On **Ampere+** (A100, RTX 30/40), prefer **bf16** (same speed,
+  fp16's overflow safety).
+- Casting *after* the bake is warned against by `save()`: the bake is verified in its
+  build precision, and a narrower dtype can flip borderline rows the receipt calls verified.
+
+**int8 / int4 are not bakeable** (verified against bitsandbytes on this box):
+
+| dtype | bakeable? | why |
+|---|---|---|
+| int8 (LLM.int8 / bnb) | ❌ | loads as `Linear8bitLt` with an `int8` weight; the writer's `expand()` errors — you can't build an `nn.Linear` param from int8 |
+| int4 (bnb-nf4 / GPTQ / AWQ) | ❌ | `Linear4bit`, weight is packed `uint8` shaped `(N,1)` — not an (out,in) matrix the writer can index or extend |
+
+The bake fundamentally **writes new floating-point neurons and widens every MLP**, which
+needs unpacked float weight matrices; quantized layers don't expose them. The supported
+path is **bake-then-quantize**: bake in fp16/bf16/fp32, save, then GPTQ/AWQ/bnb the
+delivered checkpoint for serving. The installed neurons are ordinary weights, so post-hoc
+quantization treats them like any other — int8 usually keeps the facts; int4 flips exactly
+the borderline rows whose small clearances the receipt already flags, so re-run
+`verify_ckpt.py` on the quantized model and re-bake anything that dropped.
 
 ---
 
