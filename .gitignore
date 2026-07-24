@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+baked-model/
+baked*/
+*.egg-info/
+
+# the paper itself is not ours to redistribute; keep it local
+superbake.pdf
